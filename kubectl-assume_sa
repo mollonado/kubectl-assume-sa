@@ -2,12 +2,38 @@
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
-  echo "Usage: kubectl assume-sa <pod> [outfile]"
+  echo "Usage: kubectl assume-sa <pod> [outfile] [--sts|--assume-role-with-webidentity [region]]"
+  echo ""
+  echo "Options:"
+  echo "  --sts [region]                        Also assume the pod's AWS IAM role via STS (default region: us-east-1)"
+  echo "  --assume-role-with-webidentity [region] Alias for --sts"
   exit 1
 fi
 
 POD="$1"
-OUT="${2:-}"
+OUT=""
+ASSUME_STS=false
+STS_REGION="us-east-1"
+
+# Parse arguments
+shift
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --sts|--assume-role-with-webidentity)
+      ASSUME_STS=true
+      shift
+      # Check if next arg is a region (not a flag and not empty)
+      if [[ $# -gt 0 ]] && [[ ! "$1" =~ ^-- ]]; then
+        STS_REGION="$1"
+        shift
+      fi
+      ;;
+    *)
+      OUT="$1"
+      shift
+      ;;
+  esac
+done
 
 # Resolve current namespace from kubectl context
 CURRENT_NS=$(kubectl config view --minify --output jsonpath='{..namespace}' || true)
@@ -137,13 +163,94 @@ echo "  Context: ${NEW_CONTEXT_NAME}"
 echo "  Namespace: ${NS}"
 echo
 
+# Handle AWS STS assumption if requested
+if [[ "$ASSUME_STS" == true ]]; then
+  echo "Assuming AWS IAM role from pod..."
+  echo
+  
+  # Extract AWS_ROLE_ARN from pod environment (filter out kubectl warnings)
+  ROLE_ARN=$(kubectl exec -n "$NS" "$POD" -- printenv AWS_ROLE_ARN 2>&1 | grep '^arn:' || true)
+  
+  if [[ -z "$ROLE_ARN" ]]; then
+    echo "Failed to extract AWS_ROLE_ARN from pod ${POD}"
+    echo "   Make sure the pod has IRSA configured."
+    echo
+  else
+    echo "Role ARN: ${ROLE_ARN}"
+    
+    # Extract AWS_WEB_IDENTITY_TOKEN_FILE path (filter out kubectl warnings)
+    TOKEN_FILE=$(kubectl exec -n "$NS" "$POD" -- printenv AWS_WEB_IDENTITY_TOKEN_FILE 2>&1 | grep '^/' || true)
+    
+    if [[ -z "$TOKEN_FILE" ]]; then
+      echo "Failed to extract AWS_WEB_IDENTITY_TOKEN_FILE from pod"
+      echo
+    else
+      echo "Token file: ${TOKEN_FILE}"
+      
+      # Extract the actual token content
+      IRSA_TOKEN=$(kubectl exec -n "$NS" "$POD" -- cat "$TOKEN_FILE" 2>/dev/null || true)
+      
+      if [[ -z "$IRSA_TOKEN" ]]; then
+        echo "Failed to read token from ${TOKEN_FILE}"
+        echo
+      else
+        echo "Token extracted (${#IRSA_TOKEN} bytes)"
+        
+        # Call STS AssumeRoleWithWebIdentity from local machine
+        echo "Calling AWS STS AssumeRoleWithWebIdentity..."
+        STS_RESPONSE=$(curl -s "https://sts.${STS_REGION}.amazonaws.com/?Action=AssumeRoleWithWebIdentity&RoleArn=${ROLE_ARN}&RoleSessionName=kubectl-assume-sa&WebIdentityToken=${IRSA_TOKEN}&Version=2011-06-15")
+        
+        # Check for errors in response
+        if echo "$STS_RESPONSE" | grep -q "<Error>"; then
+          echo "STS API Error:"
+          ERROR_MSG=$(echo "$STS_RESPONSE" | sed -n 's/.*<Message>\(.*\)<\/Message>.*/\1/p')
+          ERROR_CODE=$(echo "$STS_RESPONSE" | sed -n 's/.*<Code>\(.*\)<\/Code>.*/\1/p')
+          echo "   [${ERROR_CODE}] ${ERROR_MSG}"
+          echo
+        else
+          echo "STS call successful"
+          
+          # Extract credentials using sed (macOS compatible)
+          export AWS_ACCESS_KEY_ID=$(echo "$STS_RESPONSE" | sed -n 's/.*<AccessKeyId>\(.*\)<\/AccessKeyId>.*/\1/p')
+          export AWS_SECRET_ACCESS_KEY=$(echo "$STS_RESPONSE" | sed -n 's/.*<SecretAccessKey>\(.*\)<\/SecretAccessKey>.*/\1/p')
+          export AWS_SESSION_TOKEN=$(echo "$STS_RESPONSE" | sed -n 's/.*<SessionToken>\(.*\)<\/SessionToken>.*/\1/p')
+          export AWS_DEFAULT_REGION="${STS_REGION}"
+          EXPIRATION=$(echo "$STS_RESPONSE" | sed -n 's/.*<Expiration>\(.*\)<\/Expiration>.*/\1/p')
+          
+          # Verify extraction succeeded
+          if [[ -z "$AWS_ACCESS_KEY_ID" ]] || [[ -z "$AWS_SECRET_ACCESS_KEY" ]] || [[ -z "$AWS_SESSION_TOKEN" ]]; then
+            echo "Failed to extract credentials from STS response"
+            echo
+          else
+            echo "AWS credentials loaded"
+            ROLE_NAME=$(echo "${ROLE_ARN}" | sed 's|.*/||')
+            echo "  Role:    ${ROLE_NAME}"
+            echo "  Region:  ${STS_REGION}"
+            echo "  Expires: ${EXPIRATION}"
+            echo
+          fi
+        fi
+      fi
+    fi
+  fi
+fi
+
 # Check if kubie is available
 if command -v kubie >/dev/null 2>&1; then
   echo "Switching to kubie context with namespace ${NS}..."
+  export KUBECONFIG="$OUT"
   exec kubie ctx "${NEW_CONTEXT_NAME}" -n "${NS}"
 else
   echo "kubie not found. Install it to use interactive context switching."
   echo
   echo "You can use kubectl directly:"
   echo "  export KUBECONFIG=$OUT"
+  if [[ "$ASSUME_STS" == true ]] && [[ -n "${AWS_ACCESS_KEY_ID:-}" ]]; then
+    echo
+    echo "AWS credentials have been exported. To use them, run:"
+    echo "  export AWS_ACCESS_KEY_ID='${AWS_ACCESS_KEY_ID}'"
+    echo "  export AWS_SECRET_ACCESS_KEY='${AWS_SECRET_ACCESS_KEY}'"
+    echo "  export AWS_SESSION_TOKEN='${AWS_SESSION_TOKEN}'"
+    echo "  export AWS_DEFAULT_REGION='${AWS_DEFAULT_REGION}'"
+  fi
 fi
