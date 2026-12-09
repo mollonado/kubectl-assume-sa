@@ -110,7 +110,7 @@ sudo mv kubectl-assume_sa /usr/local/bin/
 ## Usage
 
 ```bash
-kubectl assume-sa <pod> [outfile] [--sts|--assume-role-with-webidentity [region]]
+kubectl assume-sa <pod> [outfile] [--sts|--assume-role-with-webidentity [region]] [--profile <name>]
 ```
 
 ### Arguments
@@ -119,6 +119,7 @@ kubectl assume-sa <pod> [outfile] [--sts|--assume-role-with-webidentity [region]
 - `[outfile]` - (Optional) Path where the kubeconfig file should be saved. If not specified, defaults to `~/.kube/assume-sa-<serviceaccount>-<namespace>.yaml`
 - `--sts` or `--assume-role-with-webidentity` - (Optional) Also assume the pod's AWS IAM role via STS AssumeRoleWithWebIdentity
 - `[region]` - (Optional) AWS region for STS calls (default: us-east-1)
+- `--profile <name>` - (Optional, with `--sts`) Also write the temporary credentials to `~/.aws/credentials` under `[<name>]` (region and expiry go to `~/.aws/config`), so any shell can use them with `AWS_PROFILE=<name>` or `aws --profile <name>`. Inside a kubie shell this happens by default, see below.
 
 ## Examples
 
@@ -157,6 +158,21 @@ This will also:
 ```bash
 kubectl assume-sa my-app-pod --sts us-west-2
 ```
+
+### Running inside a kubie shell
+
+`--sts` exports the credentials into the plugin's own process, and they reach your shell only when `kubie ctx` starts a new shell from it. Inside an existing kubie shell (`KUBIE_ACTIVE=1`), `kubie ctx` switches the context in place instead, so the exported variables are lost when the plugin exits.
+
+In that case the plugin writes the credentials to a profile named `sa-<role>-<account>` (or the name given with `--profile`) and prints how to use it:
+
+```bash
+kubectl assume-sa my-app-pod --sts
+# AWS credentials written to profile: sa-my-app-role-123456789012
+export AWS_PROFILE=sa-my-app-role-123456789012
+aws sts get-caller-identity
+```
+
+The profile holds temporary STS credentials (about one hour); running the plugin again overwrites them.
 
 ### Use the generated kubeconfig manually
 

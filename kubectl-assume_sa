@@ -2,11 +2,15 @@
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
-  echo "Usage: kubectl assume-sa <pod> [outfile] [--sts|--assume-role-with-webidentity [region]]"
+  echo "Usage: kubectl assume-sa <pod> [outfile] [--sts|--assume-role-with-webidentity [region]] [--profile <name>]"
   echo ""
   echo "Options:"
   echo "  --sts [region]                        Also assume the pod's AWS IAM role via STS (default region: us-east-1)"
   echo "  --assume-role-with-webidentity [region] Alias for --sts"
+  echo "  --profile <name>                      With --sts, also write the credentials to ~/.aws/credentials"
+  echo "                                        under [<name>], so any shell can use them (aws --profile <name>)."
+  echo "                                        Inside a kubie shell this happens by default (profile sa-<role>-<account>),"
+  echo "                                        because kubie switches context in place and the exported variables are lost."
   exit 1
 fi
 
@@ -14,6 +18,7 @@ POD="$1"
 OUT=""
 ASSUME_STS=false
 STS_REGION="us-east-1"
+AWS_PROFILE_OUT=""
 
 # Parse arguments
 shift
@@ -27,6 +32,14 @@ while [[ $# -gt 0 ]]; do
         STS_REGION="$1"
         shift
       fi
+      ;;
+    --profile)
+      if [[ $# -lt 2 ]] || [[ "$2" =~ ^-- ]]; then
+        echo "--profile needs a profile name"
+        exit 1
+      fi
+      AWS_PROFILE_OUT="$2"
+      shift 2
       ;;
     *)
       OUT="$1"
@@ -228,6 +241,31 @@ if [[ "$ASSUME_STS" == true ]]; then
             echo "  Region:  ${STS_REGION}"
             echo "  Expires: ${EXPIRATION}"
             echo
+
+            # Inside a kubie shell, `kubie ctx` switches context in place instead of
+            # spawning a new shell, so the variables exported above die with this
+            # process. Persist them as a named profile there, or whenever asked.
+            if [[ -z "$AWS_PROFILE_OUT" ]] && [[ "${KUBIE_ACTIVE:-}" == "1" ]]; then
+              ACCOUNT_ID=$(echo "${ROLE_ARN}" | cut -d: -f5)
+              AWS_PROFILE_OUT="sa-${ROLE_NAME}-${ACCOUNT_ID}"
+            fi
+            if [[ -n "$AWS_PROFILE_OUT" ]]; then
+              if ! command -v aws >/dev/null 2>&1; then
+                echo "aws CLI not found: cannot write profile ${AWS_PROFILE_OUT}"
+              else
+                # env -u AWS_PROFILE: `aws configure set` must not read or touch the caller's profile
+                for kv in "aws_access_key_id=${AWS_ACCESS_KEY_ID}" \
+                          "aws_secret_access_key=${AWS_SECRET_ACCESS_KEY}" \
+                          "aws_session_token=${AWS_SESSION_TOKEN}" \
+                          "region=${STS_REGION}" \
+                          "x_security_token_expires=${EXPIRATION}"; do
+                  env -u AWS_PROFILE aws configure set "${kv%%=*}" "${kv#*=}" --profile "$AWS_PROFILE_OUT"
+                done
+                echo "AWS credentials written to profile: ${AWS_PROFILE_OUT}"
+                echo "  Use: export AWS_PROFILE=${AWS_PROFILE_OUT}   (or aws --profile ${AWS_PROFILE_OUT} ...)"
+                echo
+              fi
+            fi
           fi
         fi
       fi
